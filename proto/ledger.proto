@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package ledger.v1;
+
+// Money is always integer minor units (cents). Never float.
+message Money {
+  int64 amount_minor = 1;   // 1234 = 12.34
+  string currency = 2;      // ISO-4217, e.g. "USD"
+}
+
+message TransferRequest {
+  string transfer_id = 1;   // idempotency key: same id => same result, applied once
+  string from_account = 2;
+  string to_account = 3;
+  Money amount = 4;
+}
+
+message TransferResponse {
+  string transfer_id = 1;
+  string status = 2;        // "COMMITTED" | "DUPLICATE"
+  Money from_balance = 3;   // balance after the transfer (only on COMMITTED)
+}
+
+message CreateAccountRequest { string account_id = 1; Money initial = 2; }
+message GetBalanceRequest  { string account_id = 1; }
+message Balance            { string account_id = 1; Money balance = 2; }
+
+service Ledger {
+  rpc CreateAccount(CreateAccountRequest) returns (Balance);
+  rpc Transfer(TransferRequest) returns (TransferResponse);
+  rpc GetBalance(GetBalanceRequest) returns (Balance);
+  // Exercise 3 (README): add a server-streaming RPC
+  // rpc WatchTransfers(GetBalanceRequest) returns (stream TransferResponse);
+}

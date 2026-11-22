@@ -1,0 +1,28 @@
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    command: "-jar DynamoDBLocal.jar -inMemory -sharedDb"
+    ports: ["8000:8000"]
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  ledger:
+    build: .
+    command: python -m ledger.server
+    environment:
+      DYNAMODB_ENDPOINT: http://dynamodb:8000
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      AWS_REGION: us-east-1
+      LEDGER_DELAY_MS: "0"        # chaos: try 1500
+      LEDGER_FAIL_RATE: "0"       # chaos: try 0.3
+    depends_on: [dynamodb]
+    ports: ["50051:50051"]
+  payments:
+    build: .
+    command: uvicorn payments.app:app --host 0.0.0.0 --port 8080
+    environment:
+      LEDGER_ADDR: ledger:50051
+      REDIS_URL: redis://redis:6379/0
+    depends_on: [ledger, redis]
+    ports: ["8080:8080"]
