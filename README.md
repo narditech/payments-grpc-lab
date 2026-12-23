@@ -8,6 +8,8 @@
 
 A small, production-shaped reference implementation: a **FastAPI** edge service calls a **gRPC ledger** that records **double-entry transfers atomically in DynamoDB**, with **Redis** handling idempotency keys at the edge.
 
+> **Article series:** a 7-part technical write-up of this lab is on [narditech.com](https://narditech.com/articles/#payments-grpc-lab), starting with [Part 1: money moves exactly once](https://narditech.com/articles/payments-grpc-lab-1-money-moves-exactly-once/). The companion Django + HTMX front-end is [payments-django-demo](https://github.com/narditech/payments-django-demo), covered in [Part 7](https://narditech.com/articles/payments-grpc-lab-7-django-front-end/).
+
 ---
 
 ## Architecture
@@ -134,7 +136,7 @@ docker-compose.yml        local stack with DynamoDB Local and Redis
 - [ ] Server-streaming `WatchTransfers` RPC
 - [ ] Transactional outbox + publisher (SQS / Kinesis)
 - [ ] Per-account rate limiting in Redis
-- [ ] Django + `select_for_update` variant on Aurora MySQL for comparison
+- [x] Django companion UI ([`payments-django-demo`](https://github.com/narditech/payments-django-demo)) and Django/DRF Pix idempotency lab ([`pix-django-lab`](https://github.com/narditech/pix-django-lab)) are now available
 - [ ] Deploy to AWS: real DynamoDB, outbox worker as a Lambda on DynamoDB Streams
 
 ## Author
