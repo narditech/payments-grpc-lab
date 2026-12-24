@@ -1,6 +1,7 @@
 import asyncio
 import grpc
 import pytest
+from botocore.exceptions import ClientError
 
 from payments import app as payments_app
 
@@ -98,6 +99,26 @@ async def test_retry_on_transient_failure(client):
     client.service._chaos = flaky
     r = await pay(client, "key-00000009")
     assert r.status_code == 201 and calls["n"] == 2
+
+
+async def test_transaction_conflict_is_retried(client, monkeypatch):
+    """DynamoDB cancels one of two transactions that touch the same account at once."""
+    await setup_accounts(client)
+    ddb = client.service.store.ddb
+    original, calls = ddb.transact_write_items, {"n": 0}
+
+    def conflict_once(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ClientError({"Error": {"Code": "TransactionCanceledException"},
+                               "CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"},
+                                                       {"Code": "None"}]}, "TransactWriteItems")
+        return original(**kwargs)
+
+    monkeypatch.setattr(ddb, "transact_write_items", conflict_once)
+    r = await pay(client, "key-00000012")
+    assert r.status_code == 201 and calls["n"] == 2
+    assert await balance(client, "alice") == "90.00"
 
 
 async def test_deadline_exceeded_returns_503_and_allows_retry(client, monkeypatch):

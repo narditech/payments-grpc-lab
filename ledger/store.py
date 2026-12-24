@@ -44,6 +44,11 @@ class AlreadyExists(LedgerError):
     code = "ALREADY_EXISTS"
 
 
+class Conflict(LedgerError):
+    """Another transaction touched the same item at the same time. Nothing was written."""
+    code = "UNAVAILABLE"
+
+
 @dataclass
 class TransferResult:
     transfer_id: str
@@ -146,6 +151,8 @@ class LedgerStore:
             if len(reasons) > 2 and reasons[2] == "ConditionalCheckFailed":
                 self._ensure_exists(to_acc)
                 raise LedgerError(f"currency mismatch on {to_acc}") from e
+            if "TransactionConflict" in reasons:
+                raise Conflict("concurrent transfer on the same account, try again") from e
             raise
         balance, _ = self.get_balance(from_acc)
         return TransferResult(transfer_id, "COMMITTED", balance, currency)
