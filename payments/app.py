@@ -31,6 +31,7 @@ DEADLINE_S = float(os.environ.get("LEDGER_DEADLINE_S", "2.0"))
 MAX_ATTEMPTS = int(os.environ.get("LEDGER_MAX_ATTEMPTS", "3"))
 PROCESSING_TTL = 30
 RESULT_TTL = 24 * 3600
+MAX_MINOR = 2**63 - 1  # Money.amount_minor is int64
 RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
 
 from contextlib import asynccontextmanager
@@ -57,6 +58,9 @@ def to_minor(value: str) -> int:
         d = Decimal(value)
     except InvalidOperation as e:
         raise ValueError("invalid amount") from e
+    # NaN, Infinity and huge exponents parse as Decimal, then raise when quantized or packed.
+    if not d.is_finite() or abs(d) > Decimal(MAX_MINOR) / 100:
+        raise ValueError("invalid amount")
     if d != d.quantize(Decimal("0.01")):
         raise ValueError("max 2 decimal places")
     return int(d * 100)
@@ -84,7 +88,14 @@ class PaymentIn(BaseModel):
 class AccountIn(BaseModel):
     account_id: str = Field(min_length=1)
     initial: str = "0.00"
-    currency: str = "USD"
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+
+    @field_validator("initial")
+    @classmethod
+    def _initial(cls, v: str) -> str:
+        if to_minor(v) < 0:
+            raise ValueError("initial must be >= 0")
+        return v
 
 
 # ------------------------------------------------------------------ wiring
@@ -153,6 +164,11 @@ async def create_payment(body: PaymentIn, request: Request,
             transfer_id=idempotency_key, from_account=body.from_account, to_account=body.to_account,
             amount=pb.Money(amount_minor=to_minor(body.amount), currency=body.currency)))
     except grpc.aio.AioRpcError as e:
+        if e.code() == grpc.StatusCode.ALREADY_EXISTS:
+            # The ledger already spent this key on another body. Caching this answer would
+            # block the original request's own replay, so release the key instead.
+            await r.delete(key)
+            raise HTTPException(422, "Idempotency-Key reused with a different request body")
         err = http_error(e)
         if err.status_code >= 500:
             await r.delete(key)          # transient: let the client retry with the same key
