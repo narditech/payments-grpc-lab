@@ -60,10 +60,16 @@ async def test_unknown_account(client):
     assert (await pay(client, "key-00000005", frm="alice", to="carol")).status_code == 404
 
 
-@pytest.mark.parametrize("amount", ["0", "-1.00", "0.001", "abc"])
+@pytest.mark.parametrize("amount", ["0", "-1.00", "0.001", "abc", "NaN", "Infinity", "1e30", "92233720368547758.08"])
 async def test_amount_validation(client, amount):
     await setup_accounts(client)
     assert (await pay(client, "key-00000006", amount)).status_code == 422
+
+
+@pytest.mark.parametrize("initial", ["abc", "NaN", "0.001", "-1.00", "1e30"])
+async def test_initial_balance_validation(client, initial):
+    r = await client.post("/accounts", json={"account_id": "alice", "initial": initial})
+    assert r.status_code == 422
 
 
 async def test_concurrent_double_click(client):
@@ -81,6 +87,17 @@ async def test_ledger_idempotent_even_if_redis_is_lost(client):
     await payments_app.app.state.redis.flushall()      # cache gone
     r = await pay(client, "key-00000008")
     assert r.status_code == 201 and r.json()["status"] == "DUPLICATE"
+    assert await balance(client, "alice") == "90.00"
+
+
+async def test_key_reuse_after_redis_loss_does_not_block_the_original(client):
+    await setup_accounts(client)
+    await pay(client, "key-00000011", "10.00")
+    await payments_app.app.state.redis.flushall()      # cache gone, the ledger still knows the key
+    reused = await pay(client, "key-00000011", "99.00")
+    assert reused.status_code == 422
+    original = await pay(client, "key-00000011", "10.00")
+    assert original.status_code == 201 and original.json()["status"] == "DUPLICATE"
     assert await balance(client, "alice") == "90.00"
 
 

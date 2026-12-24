@@ -69,11 +69,11 @@ sequenceDiagram
 | Scenario | Expected behavior |
 |---|---|
 | Client retries the same request | Same response, `Idempotent-Replayed: true`, money moved once |
-| Same key, different body | `422` |
+| Same key, different body (also after a Redis wipe) | `422`, and the original request can still be replayed |
 | Two identical requests at the same time | One `201`, one `409` |
 | Insufficient funds | `422`, no balance changes, retry gets the same answer |
 | Unknown account | `404` |
-| Invalid amounts (`0`, negative, 3 decimals, text) | `422` |
+| Invalid amounts (`0`, negative, 3 decimals, text, `NaN`, beyond int64) | `422` |
 | Redis cache wiped, client retries | Ledger returns `DUPLICATE`, money moved once |
 | Ledger briefly unavailable | Automatic retry succeeds |
 | Ledger slower than the deadline | `503`; retrying with the same key never moves money twice |
@@ -82,7 +82,7 @@ sequenceDiagram
 
 ```bash
 make setup   # virtualenv, dependencies, gRPC stubs
-make test    # 13 tests, no Docker needed (moto + fakeredis + a real in-process gRPC server)
+make test    # no Docker needed (moto + fakeredis + a real in-process gRPC server)
 
 make up      # DynamoDB Local + Redis + ledger + payments in Docker
 make demo    # sends the same payment three times with one key
