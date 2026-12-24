@@ -75,6 +75,7 @@ sequenceDiagram
 | Unknown account | `404` |
 | Invalid amounts (`0`, negative, 3 decimals, text, `NaN`, beyond int64) | `422` |
 | Redis cache wiped, client retries | Ledger returns `DUPLICATE`, money moved once |
+| Two transfers on the same account at the same instant | DynamoDB cancels one, the edge retries it |
 | Ledger briefly unavailable | Automatic retry succeeds |
 | Ledger slower than the deadline | `503`; retrying with the same key never moves money twice |
 
