@@ -60,7 +60,7 @@ sequenceDiagram
 - **Money is integers.** Amounts enter as decimal strings (`"12.34"`), are validated with `Decimal` and travel as `int64` minor units in the protobuf contract. No floats anywhere.
 - **One transaction per transfer.** The ledger writes the transfer record, the debit and the credit in a single `TransactWriteItems` call with condition expressions, so a partial transfer cannot exist.
 - **Idempotency in two layers.** Redis gives fast replays and blocks concurrent duplicates; the ledger independently refuses a second write for the same `transfer_id`. Losing Redis never causes a double debit.
-- **Key reuse is detected.** The same `Idempotency-Key` with a different body is rejected (422) instead of silently replayed.
+- **Key reuse is detected.** The same `Idempotency-Key` with a different body is rejected (422) instead of silently replayed. The edge keeps two hashes, one of the parsed body and one of the JSON as sent, and a retry has to match one of them. During a rolling deploy, a retry can land on an instance that knows one field more or one less, and it is still recognized.
 - **Retries only where safe.** The gRPC client retries `UNAVAILABLE` and `DEADLINE_EXCEEDED` with exponential backoff and full jitter, which is only correct because the operation is idempotent end to end.
 - **Business errors are final, transient errors are not.** Insufficient funds is cached and replayed; a 503 releases the key so the client can retry.
 
@@ -70,6 +70,7 @@ sequenceDiagram
 |---|---|
 | Client retries the same request | Same response, `Idempotent-Replayed: true`, money moved once |
 | Same key, different body (also after a Redis wipe) | `422`, and the original request can still be replayed |
+| Retry lands on another version of the service, with or without a new optional field | Same response, money moved once |
 | Two identical requests at the same time | One `201`, one `409` |
 | Insufficient funds | `422`, no balance changes, retry gets the same answer |
 | Unknown account | `404` |
