@@ -1,5 +1,12 @@
 import asyncio
+import hashlib
+import json
+import sys
+import types
+from pathlib import Path
+
 import grpc
+import httpx
 import pytest
 from botocore.exceptions import ClientError
 
@@ -154,3 +161,69 @@ async def test_deadline_exceeded_returns_503_and_allows_retry(client, monkeypatc
     retry = await pay(client, "key-00000010")
     assert retry.status_code == 201 and retry.json()["status"] in {"COMMITTED", "DUPLICATE"}
     assert await balance(client, "alice") == "90.00"
+
+
+# ------------------------------------------------------------------ two versions of the edge at once
+@pytest.fixture
+def next_version(client):
+    """The same service one release later, with a new optional field, on the same Redis and ledger."""
+    source = Path(payments_app.__file__).read_text()
+    marker = '    @field_validator("amount")\n'
+    assert source.count(marker) == 1
+    module = types.ModuleType("payments_app_next")
+    sys.modules[module.__name__] = module
+    exec(compile(source.replace(marker, "    memo: str | None = None\n\n" + marker), "app_next.py", "exec"), vars(module))
+    module.app.state.redis = payments_app.app.state.redis
+    module.app.state.ledger = payments_app.app.state.ledger
+    yield httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://next")
+    del sys.modules[module.__name__]
+
+
+@pytest.mark.parametrize("extra", [{}, {"memo": "rent"}], ids=["old-client", "new-client"])
+@pytest.mark.parametrize("upgrade", [True, False], ids=["old-then-new", "new-then-old"])
+async def test_retry_that_lands_on_another_version_is_replayed(client, next_version, extra, upgrade):
+    """During a rolling deploy, the retry may reach an instance that knows one field more, or one less."""
+    await setup_accounts(client)
+    body = {"from_account": "alice", "to_account": "bob", "amount": "10.00", **extra}
+    headers = {"Idempotency-Key": "key-00000013"}
+    first, second = (client, next_version) if upgrade else (next_version, client)
+    paid = await first.post("/payments", json=body, headers=headers)
+    retry = await second.post("/payments", json=dict(reversed(body.items())), headers=headers)
+    assert (paid.status_code, retry.status_code) == (201, 201)
+    assert retry.headers.get("Idempotent-Replayed") == "true" and retry.json() == paid.json()
+    assert await balance(client, "alice") == "90.00"
+
+
+@pytest.mark.parametrize("change", [{"amount": "99.00"}, {"to_account": "carol"}, {"currency": "EUR"}, {"memo": "x"}])
+async def test_key_reuse_is_still_refused_on_another_version(client, next_version, change):
+    await setup_accounts(client)
+    body = {"from_account": "alice", "to_account": "bob", "amount": "10.00"}
+    headers = {"Idempotency-Key": "key-00000014"}
+    assert (await client.post("/payments", json=body, headers=headers)).status_code == 201
+    reused = await next_version.post("/payments", json={**body, **change}, headers=headers)
+    assert reused.status_code == 422 and "reused" in reused.json()["detail"]
+    assert await balance(client, "alice") == "90.00"
+
+
+async def test_leaving_out_a_default_is_still_the_same_request(client):
+    await setup_accounts(client)
+    await pay(client, "key-00000016")
+    body = {"from_account": "alice", "to_account": "bob", "amount": "10.00", "currency": "USD"}
+    retry = await client.post("/payments", json=body, headers={"Idempotency-Key": "key-00000016"})
+    assert retry.status_code == 201 and retry.headers.get("Idempotent-Replayed") == "true"
+
+
+async def test_entries_from_the_release_before_the_request_hash_are_replayed(client):
+    """Deploying this very change must not refuse the retries of the last 24 hours."""
+    await setup_accounts(client)
+    await pay(client, "key-00000015")
+    redis = payments_app.app.state.redis
+    entry = json.loads(await redis.get("idem:key-00000015"))
+    model = payments_app.PaymentIn(from_account="alice", to_account="bob", amount="10.00")
+    old_hash = hashlib.sha256(model.model_dump_json().encode()).hexdigest()
+    assert entry["fp"] == old_hash          # an instance of that release still understands it
+    del entry["request_fp"]                 # and this is all it would have written
+    await redis.set("idem:key-00000015", json.dumps(entry))
+    retry = await pay(client, "key-00000015")
+    assert retry.status_code == 201 and retry.headers.get("Idempotent-Replayed") == "true"
+    assert (await pay(client, "key-00000015", "99.00")).status_code == 422

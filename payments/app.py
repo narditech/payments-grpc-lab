@@ -5,6 +5,7 @@ What to explain in an interview:
   * Redis SET NX marks the key as "processing" (protects against concurrent double-clicks);
     the final response is cached for 24h and replayed on retries.
   * Same key + different body -> 422 (key reuse). Same key while processing -> 409.
+    The body is compared both as parsed and as sent, so two versions of this service agree on it.
   * The ledger is ALSO idempotent (transfer_id = key), so even if Redis is lost, money moves once.
   * gRPC call has a deadline and retries only on transient errors (UNAVAILABLE / DEADLINE_EXCEEDED),
     with exponential backoff + jitter. Retrying is safe *because* the operation is idempotent.
@@ -121,6 +122,19 @@ def http_error(e: grpc.aio.AioRpcError) -> HTTPException:
     return HTTPException(mapping.get(e.code(), 503), detail=e.details())
 
 
+async def fingerprints(request: Request, body: BaseModel) -> dict[str, str]:
+    """Two hashes of one request. A retry has to match one of them.
+
+    fp:         the parsed model, so leaving "currency" out equals sending its default.
+    request_fp: the JSON the client sent, whatever its key order or spacing. During a rolling
+                deploy one instance may know a field that another does not. They parse the
+                same request differently, but they were sent the same thing.
+    """
+    sent = json.dumps(await request.json(), sort_keys=True, separators=(",", ":"))
+    return {"fp": hashlib.sha256(body.model_dump_json().encode()).hexdigest(),
+            "request_fp": hashlib.sha256(sent.encode()).hexdigest()}
+
+
 # ------------------------------------------------------------------ routes
 @app.post("/accounts", status_code=201)
 async def create_account(body: AccountIn):
@@ -145,14 +159,14 @@ async def get_account(account_id: str):
 async def create_payment(body: PaymentIn, request: Request,
                          idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=8, max_length=128)):
     r: aioredis.Redis = app.state.redis
-    fp = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+    hashes = await fingerprints(request, body)
     key = f"idem:{idempotency_key}"
 
     # 1) claim the key atomically
-    claimed = await r.set(key, json.dumps({"state": "processing", "fp": fp}), nx=True, ex=PROCESSING_TTL)
+    claimed = await r.set(key, json.dumps({"state": "processing", **hashes}), nx=True, ex=PROCESSING_TTL)
     if not claimed:
         cached = json.loads(await r.get(key) or "{}")
-        if cached.get("fp") != fp:
+        if not any(cached.get(name) == value for name, value in hashes.items()):
             raise HTTPException(422, "Idempotency-Key reused with a different request body")
         if cached.get("state") == "processing":
             raise HTTPException(409, "a request with this Idempotency-Key is still processing")
@@ -173,13 +187,13 @@ async def create_payment(body: PaymentIn, request: Request,
         if err.status_code >= 500:
             await r.delete(key)          # transient: let the client retry with the same key
         else:                            # business error: cache it, a retry gets the same answer
-            await r.set(key, json.dumps({"state": "done", "fp": fp, "status": err.status_code,
+            await r.set(key, json.dumps({"state": "done", **hashes, "status": err.status_code,
                                          "response": {"detail": err.detail}}), ex=RESULT_TTL)
         raise err
 
     response = {"payment_id": res.transfer_id, "status": res.status,
                 "from_balance": from_minor(res.from_balance.amount_minor) if res.HasField("from_balance") else None}
-    await r.set(key, json.dumps({"state": "done", "fp": fp, "status": 201, "response": response}), ex=RESULT_TTL)
+    await r.set(key, json.dumps({"state": "done", **hashes, "status": 201, "response": response}), ex=RESULT_TTL)
     return response
 
 
